@@ -8,6 +8,7 @@ const { ObjectId } = require('mongodb');
 const allFiles = require('../models/allFiles');
 const Folder = require('../models/folder');
 const User = require('../models/user');
+const Share = require('../models/share');
 const { uploadToB2, downloadFromB2, deleteFromB2 } = require('../b2');
 const isAuth = require('../middleware/passport');
 const { requireVerified } = require('../middleware/passport');
@@ -16,6 +17,8 @@ const { PURPOSES } = tokens;
 
 const UPLOAD_SIZE_LIMIT = 5 * 1024 * 1024;
 const STORAGE_LIMIT = 5 * 1024 * 1024 * 1024;
+const MAX_SHARES_PER_FILE = 20;
+const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
 const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: UPLOAD_SIZE_LIMIT } });
 
@@ -146,8 +149,25 @@ module.exports = (db, bucket) => {
         const header = req.headers.authorization;
         const payload = tokens.verify(header || req.query.token, PURPOSES.AUTH);
         if (!payload) return false;
-        const owner = await User.findOne({ username: payload.username }).select('_id');
-        return !!owner && owner._id.toString() === file.userId.toString();
+        const viewer = await User.findOne({ username: payload.username }).select('_id email emailVerified');
+        if (!viewer) return false;
+        if (viewer._id.toString() === file.userId.toString()) return true;
+        if (!viewer.emailVerified) return false;
+        return !!(await Share.exists({ fileId: file.fileId, email: viewer.email.toLowerCase() }));
+    }
+
+    function confirmedEmail(user) {
+        return user?.emailVerified && user.email ? user.email.toLowerCase() : null;
+    }
+
+    async function ownedFile(req) {
+        const fileId = parseId(req.params.fileId);
+        return fileId ? allFiles.findOne({ fileId, userId: req.user._id }) : null;
+    }
+
+    async function shareList(fileId) {
+        const shares = await Share.find({ fileId }).sort({ createdAt: 1 }).lean();
+        return shares.map(s => ({ id: s._id, email: s.email, sharedAt: s.createdAt, seen: !!s.seenAt }));
     }
 
     async function deleteStoredFile(file) {
@@ -158,6 +178,7 @@ module.exports = (db, bucket) => {
             await chunks_collection.deleteMany({ files_id: file.fileId });
         }
         await allFiles.deleteOne({ _id: file._id });
+        await Share.deleteMany({ fileId: file.fileId });
     }
 
     const validateApiKey = async (req, res, next) => {
@@ -280,6 +301,11 @@ module.exports = (db, bucket) => {
     router.get(['/all', '/all/:id'], isAuth(), async (req, res) => {
         try {
             const userfiles = await allFiles.find({ userId: req.user._id });
+            const shareCounts = await Share.aggregate([
+                { $match: { ownerId: req.user._id } },
+                { $group: { _id: '$fileId', count: { $sum: 1 } } },
+            ]);
+            const sharedWith = new Map(shareCounts.map(s => [s._id.toString(), s.count]));
 
             const fileList = userfiles.map(f => ({
                 ID: f.fileId,
@@ -290,6 +316,7 @@ module.exports = (db, bucket) => {
                 sizeBytes: f.sizeBytes || 0,
                 folderId: f.folderId || null,
                 isPublic: f.isPublic,
+                sharedWith: sharedWith.get(f.fileId.toString()) || 0,
                 CreatedAt: f.createdAt,
             }));
 
@@ -525,6 +552,143 @@ module.exports = (db, bucket) => {
         } catch (error) {
             console.error('Error fetching storage usage:', error);
             res.status(500).json({ error: 'Failed to fetch storage usage' });
+        }
+    });
+
+    router.get('/shares/:fileId', isAuth(), async (req, res) => {
+        try {
+            const file = await ownedFile(req);
+            if (!file) return res.status(404).send({ error: 'File not found' });
+            res.status(200).send({ shares: await shareList(file.fileId) });
+        } catch (error) {
+            console.error('Error listing shares:', error);
+            res.status(500).send({ error: 'Failed to load who this file is shared with' });
+        }
+    });
+
+    router.post('/shares/:fileId', isAuth(), requireVerified, async (req, res) => {
+        try {
+            const file = await ownedFile(req);
+            if (!file) return res.status(404).send({ error: 'File not found' });
+
+            const raw = Array.isArray(req.body.emails) ? req.body.emails : [req.body.emails];
+            const emails = [...new Set(raw
+                .filter(e => typeof e === 'string')
+                .map(e => e.trim().toLowerCase())
+                .filter(Boolean))];
+
+            if (emails.length === 0) {
+                return res.status(400).send({ error: 'Add at least one email address' });
+            }
+            const invalid = emails.filter(e => e.length > 254 || !EMAIL_PATTERN.test(e));
+            if (invalid.length > 0) {
+                return res.status(400).send({ error: `Not a valid email: ${invalid[0]}` });
+            }
+            const own = (req.user.email || '').toLowerCase();
+            const recipients = emails.filter(e => e !== own);
+            if (recipients.length === 0) {
+                return res.status(400).send({ error: "You can't share a file with yourself" });
+            }
+
+            const existing = await Share.find({ fileId: file.fileId }).select('email').lean();
+            const known = new Set(existing.map(s => s.email));
+            const added = recipients.filter(e => !known.has(e));
+            if (existing.length + added.length > MAX_SHARES_PER_FILE) {
+                return res.status(400).send({ error: `A file can be shared with up to ${MAX_SHARES_PER_FILE} people` });
+            }
+
+            if (added.length > 0) {
+                await Share.bulkWrite(added.map(email => ({
+                    updateOne: {
+                        filter: { fileId: file.fileId, email },
+                        update: { $setOnInsert: { fileId: file.fileId, ownerId: req.user._id, email, createdAt: new Date() } },
+                        upsert: true,
+                    },
+                })));
+            }
+
+            res.status(200).send({ added: added.length, shares: await shareList(file.fileId) });
+        } catch (error) {
+            console.error('Error sharing file:', error);
+            res.status(500).send({ error: 'Failed to share the file' });
+        }
+    });
+
+    router.delete('/shares/:fileId/:shareId', isAuth(), async (req, res) => {
+        try {
+            const file = await ownedFile(req);
+            const shareId = parseId(req.params.shareId);
+            if (!file || !shareId) return res.status(404).send({ error: 'Not found' });
+            await Share.deleteOne({ _id: shareId, fileId: file.fileId });
+            res.status(200).send({ shares: await shareList(file.fileId) });
+        } catch (error) {
+            console.error('Error removing share:', error);
+            res.status(500).send({ error: 'Failed to stop sharing' });
+        }
+    });
+
+    router.get('/shared-with-me', isAuth(), async (req, res) => {
+        try {
+            const email = confirmedEmail(req.user);
+            if (!email) {
+                return res.status(200).send({ files: [], needsConfirmation: true });
+            }
+
+            const shares = await Share.find({ email }).sort({ createdAt: -1 }).lean();
+            if (shares.length === 0) return res.status(200).send({ files: [] });
+
+            const files = await allFiles.find({ fileId: { $in: shares.map(s => s.fileId) } }).lean();
+            const ownerIds = [...new Set(shares.map(s => s.ownerId.toString()))];
+            const owners = await User.find({ _id: { $in: ownerIds } }).select('username').lean();
+            const fileById = new Map(files.map(f => [f.fileId.toString(), f]));
+            const ownerById = new Map(owners.map(o => [o._id.toString(), o.username]));
+
+            const list = shares
+                .filter(s => fileById.has(s.fileId.toString()))
+                .map(s => {
+                    const f = fileById.get(s.fileId.toString());
+                    return {
+                        shareId: s._id,
+                        ID: f.fileId,
+                        Filename: f.file_name,
+                        size: f.size,
+                        sizeBytes: f.sizeBytes || 0,
+                        CreatedAt: f.createdAt,
+                        sharedAt: s.createdAt,
+                        from: ownerById.get(s.ownerId.toString()) || 'Someone',
+                        isNew: !s.seenAt,
+                    };
+                });
+
+            res.status(200).send({ files: list });
+        } catch (error) {
+            console.error('Error loading shared files:', error);
+            res.status(500).send({ error: 'Failed to load files shared with you' });
+        }
+    });
+
+    router.post('/shared-with-me/seen', isAuth(), async (req, res) => {
+        try {
+            const email = confirmedEmail(req.user);
+            if (email) await Share.updateMany({ email, seenAt: null }, { $set: { seenAt: new Date() } });
+            res.status(200).send({ success: true });
+        } catch (error) {
+            console.error('Error marking shares seen:', error);
+            res.status(500).send({ error: 'Failed to update' });
+        }
+    });
+
+    router.delete('/shared-with-me/:shareId', isAuth(), async (req, res) => {
+        try {
+            const email = confirmedEmail(req.user);
+            const shareId = parseId(req.params.shareId);
+            if (!email || !shareId) return res.status(404).send({ error: 'Not found' });
+            const result = await Share.deleteOne({ _id: shareId, email });
+            if (result.deletedCount === 0) return res.status(404).send({ error: 'Not found' });
+            res.status(200).send({ success: true });
+        } catch (error) {
+            console.error('Error removing shared file:', error);
+            res.status(500).send({ error: 'Failed to remove the file from your list' });
         }
     });
 

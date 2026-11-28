@@ -210,6 +210,62 @@ export const revokeApiKey = createAsyncThunk("user/revokeApiKey", async (_, { re
   }
 })
 
+const authHeaders = () => ({ headers: { Authorization: getCookie("token") } })
+
+export const GetFileShares = createAsyncThunk("user/getFileShares", async (fileId, { rejectWithValue }) => {
+  try {
+    const result = await axios.get(`${link_files}/shares/${fileId}`, authHeaders())
+    return result.data
+  } catch (error) {
+    return rejectWithValue(error.response?.data || { error: "Couldn't load who has access" })
+  }
+})
+
+export const ShareFile = createAsyncThunk("user/shareFile", async ({ fileId, emails }, { rejectWithValue }) => {
+  try {
+    const result = await axios.post(`${link_files}/shares/${fileId}`, { emails }, authHeaders())
+    return { fileId, ...result.data }
+  } catch (error) {
+    return rejectWithValue(error.response?.data || { error: "Couldn't share the file" })
+  }
+})
+
+export const UnshareFile = createAsyncThunk("user/unshareFile", async ({ fileId, shareId }, { rejectWithValue }) => {
+  try {
+    const result = await axios.delete(`${link_files}/shares/${fileId}/${shareId}`, authHeaders())
+    return { fileId, ...result.data }
+  } catch (error) {
+    return rejectWithValue(error.response?.data || { error: "Couldn't remove access" })
+  }
+})
+
+export const GetSharedWithMe = createAsyncThunk("user/getSharedWithMe", async (_, { rejectWithValue }) => {
+  try {
+    const result = await axios.get(`${link_files}/shared-with-me`, authHeaders())
+    return result.data
+  } catch (error) {
+    return rejectWithValue(error.response?.data || { error: "Couldn't load files shared with you" })
+  }
+})
+
+export const MarkSharedSeen = createAsyncThunk("user/markSharedSeen", async (_, { rejectWithValue }) => {
+  try {
+    await axios.post(`${link_files}/shared-with-me/seen`, null, authHeaders())
+    return true
+  } catch (error) {
+    return rejectWithValue(error.response?.data || { error: "Couldn't update" })
+  }
+})
+
+export const RemoveSharedWithMe = createAsyncThunk("user/removeSharedWithMe", async (shareId, { rejectWithValue }) => {
+  try {
+    await axios.delete(`${link_files}/shared-with-me/${shareId}`, authHeaders())
+    return shareId
+  } catch (error) {
+    return rejectWithValue(error.response?.data || { error: "Couldn't remove the file" })
+  }
+})
+
 export const getStorageUsage = createAsyncThunk("user/getStorageUsage", async (userId, { rejectWithValue }) => {
   try {
     const result = await axios.get(`${link_files}/storage`, {
@@ -313,6 +369,8 @@ const initialState = {
   user: null,
   files: null,
   folders: [],
+  sharedWithMe: null,
+  sharedNeedsConfirmation: false,
   apiKey: null,
   apiKeyPreview: null,
   hasApiKey: false,
@@ -334,6 +392,8 @@ export const userSlice = createSlice({
       eraseCookie("token")
       state.files = null
       state.folders = []
+      state.sharedWithMe = null
+      state.sharedNeedsConfirmation = false
       state.user = null
       state.apiKey = null
       state.apiKeyPreview = null
@@ -624,6 +684,28 @@ export const userSlice = createSlice({
           const file = state.files.find(f => String(f.ID) === String(action.payload.fileId))
           if (file) file.isPublic = action.payload.isPublic
         }
+      })
+
+      .addCase(GetSharedWithMe.fulfilled, (state, action) => {
+        state.sharedWithMe = action.payload?.files || []
+        state.sharedNeedsConfirmation = !!action.payload?.needsConfirmation
+      })
+      .addCase(GetSharedWithMe.rejected, (state) => {
+        if (state.sharedWithMe === null) state.sharedWithMe = []
+      })
+      .addCase(MarkSharedSeen.fulfilled, (state) => {
+        if (state.sharedWithMe) state.sharedWithMe.forEach((f) => { f.isNew = false })
+      })
+      .addCase(RemoveSharedWithMe.fulfilled, (state, action) => {
+        if (state.sharedWithMe) state.sharedWithMe = state.sharedWithMe.filter((f) => f.shareId !== action.payload)
+      })
+      .addCase(ShareFile.fulfilled, (state, action) => {
+        const file = state.files?.find((f) => String(f.ID) === String(action.payload.fileId))
+        if (file) file.sharedWith = action.payload.shares?.length || 0
+      })
+      .addCase(UnshareFile.fulfilled, (state, action) => {
+        const file = state.files?.find((f) => String(f.ID) === String(action.payload.fileId))
+        if (file) file.sharedWith = action.payload.shares?.length || 0
       })
 
       .addCase(GetUserFolders.fulfilled, (state, action) => {

@@ -12,13 +12,16 @@ import {
   DeleteFolder,
   RenameFolder,
   MoveFile,
+  GetSharedWithMe,
+  MarkSharedSeen,
+  RemoveSharedWithMe,
   ToggleVisibility,
   getStorageUsage,
   logout,
 } from "../redux/userSlice"
 import SettingsModal from "./SettingsModal"
 import Icon, { FileGlyph } from "./profile/Icon"
-import FileDetails from "./profile/FileDetails"
+import FileDetails, { ReceivedDetails } from "./profile/FileDetails"
 import UploadPanel from "./profile/UploadPanel"
 import Toasts, { useToasts } from "./profile/Toasts"
 import { confirmDialog } from "./profile/confirm"
@@ -32,6 +35,7 @@ const FILE_DRAG_TYPE = "application/x-savage-file"
 const VIEWS = {
   home: { title: "My Drive", icon: "home" },
   recent: { title: "Recent", icon: "clock" },
+  inbox: { title: "Shared with me", icon: "users" },
   shared: { title: "Public links", icon: "globe" },
   all: { title: "All files", icon: "files" },
 }
@@ -55,6 +59,8 @@ function Profile() {
   const folders = useSelector((state) => state.user.folders)
   const user = useSelector((state) => state.user.user)
   const storageUsage = useSelector((state) => state.user.storageUsage)
+  const received = useSelector((state) => state.user.sharedWithMe)
+  const sharedNeedsConfirmation = useSelector((state) => state.user.sharedNeedsConfirmation)
   const dispatch = useDispatch()
   const navigate = useNavigate()
 
@@ -76,6 +82,7 @@ function Profile() {
   const [settingsOpen, setSettingsOpen] = useState(false)
   const [externalDrag, setExternalDrag] = useState(false)
   const [dropTarget, setDropTarget] = useState(null)
+  const [freshShares, setFreshShares] = useState(() => new Set())
 
   const { toasts, push: toast, dismiss: dismissToast } = useToasts()
   const fileInputRef = useRef(null)
@@ -83,10 +90,13 @@ function Profile() {
   const searchRef = useRef(null)
   const dragDepth = useRef(0)
 
-  const loading = files === null
+  const inbox = view === "inbox"
+  const loading = inbox ? received === null : files === null
   const allFiles = useMemo(() => files || [], [files])
+  const receivedFiles = useMemo(() => received || [], [received])
+  const newShareCount = receivedFiles.filter((f) => f.isNew).length
   const currentFolder = folders.find((f) => f._id === currentFolderId) || null
-  const selectedFile = allFiles.find((f) => String(f.ID) === String(selectedId)) || null
+  const selectedFile = (inbox ? receivedFiles : allFiles).find((f) => String(f.ID) === String(selectedId)) || null
   const folderName = useCallback((id) => folders.find((f) => f._id === id)?.name, [folders])
 
   const refresh = useCallback(() => {
@@ -99,8 +109,28 @@ function Profile() {
       dispatch(GetUserFiles(user._id))
       dispatch(GetUserFolders(user._id))
       dispatch(getStorageUsage(user._id))
+      dispatch(GetSharedWithMe())
     }
   }, [user?._id, dispatch])
+
+  useEffect(() => {
+    if (view !== "inbox") {
+      setFreshShares(new Set())
+      return
+    }
+    let active = true
+    dispatch(GetSharedWithMe()).then((r) => {
+      if (!active || !GetSharedWithMe.fulfilled.match(r)) return
+      const ids = (r.payload.files || []).filter((f) => f.isNew).map((f) => f.shareId)
+      if (ids.length) {
+        setFreshShares(new Set(ids))
+        dispatch(MarkSharedSeen())
+      }
+    })
+    return () => {
+      active = false
+    }
+  }, [view, dispatch])
 
   useEffect(() => writePref("layout", layout), [layout])
   useEffect(() => writePref("sort", sort), [sort])
@@ -144,6 +174,13 @@ function Profile() {
   const searching = search.trim().length > 0
 
   const visibleFiles = useMemo(() => {
+    if (view === "inbox") {
+      const q = search.trim().toLowerCase()
+      const list = q ? receivedFiles.filter((f) => f.Filename?.toLowerCase().includes(q)) : receivedFiles
+      const bySharedAt = (a, b) => new Date(b.sharedAt) - new Date(a.sharedAt)
+      const compare = sort === "name" || sort === "largest" ? SORTS[sort].compare : sort === "oldest" ? (a, b) => -bySharedAt(a, b) : bySharedAt
+      return [...list].sort(compare)
+    }
     let list = allFiles
     if (searching) {
       const q = search.trim().toLowerCase()
@@ -155,7 +192,7 @@ function Profile() {
     }
     const sorted = [...list].sort(view === "recent" && !searching ? SORTS.newest.compare : SORTS[sort].compare)
     return view === "recent" && !searching ? sorted.slice(0, 30) : sorted
-  }, [allFiles, searching, search, view, currentFolderId, sort])
+  }, [allFiles, receivedFiles, searching, search, view, currentFolderId, sort])
 
   const showFolderLocation = searching || view !== "home"
   const showFolders = !searching && view === "home" && !currentFolderId
@@ -495,9 +532,41 @@ function Profile() {
   const title = searching ? `Results for "${search.trim()}"` : currentFolder && view === "home" ? currentFolder.name : VIEWS[view].title
   const countLabel = loading
     ? "Loading files…"
-    : `${visibleFiles.length} ${visibleFiles.length === 1 ? "file" : "files"}${totalBytes ? `, ${formatBytes(totalBytes)}` : ""}`
+    : inbox
+      ? `${visibleFiles.length} ${visibleFiles.length === 1 ? "file" : "files"} shared with you`
+      : `${visibleFiles.length} ${visibleFiles.length === 1 ? "file" : "files"}${totalBytes ? `, ${formatBytes(totalBytes)}` : ""}`
+
+  const removeReceived = async (file) => {
+    const ok = await confirmDialog({
+      title: `Remove "${file.Filename}"?`,
+      text: `You'll lose access unless ${file.from} shares it with you again. Their copy isn't affected.`,
+      confirmLabel: "Remove",
+    })
+    if (!ok) return
+    const result = await dispatch(RemoveSharedWithMe(file.shareId))
+    if (RemoveSharedWithMe.fulfilled.match(result)) {
+      if (String(selectedId) === String(file.ID)) setSelectedId(null)
+      toast(`Removed ${file.Filename} from your list`)
+    } else {
+      toast("Couldn't remove the file. Try again.", { tone: "error" })
+    }
+  }
 
   const emptyState = () => {
+    if (inbox && sharedNeedsConfirmation) {
+      return {
+        icon: "mail",
+        title: "Confirm your email to see shared files",
+        text: `Files shared with ${user?.email} appear here once you've confirmed that address.`,
+      }
+    }
+    if (inbox && !searching) {
+      return {
+        icon: "users",
+        title: "Nothing shared with you yet",
+        text: `When someone shares a file with ${user?.email}, it shows up here.`,
+      }
+    }
     if (searching) {
       return {
         icon: "search",
@@ -537,6 +606,114 @@ function Profile() {
       </span>
     ) : null
 
+  const peopleChip = (file) =>
+    file.sharedWith > 0 ? (
+      <span className="pf-chip is-people" title={`Shared with ${file.sharedWith} ${file.sharedWith === 1 ? "person" : "people"}`}>
+        <Icon name="users" size={12} />
+        <span className="pf-num">{file.sharedWith}</span>
+      </span>
+    ) : null
+
+  const renderReceivedGrid = () => (
+    <div className="pf-grid">
+      {visibleFiles.map((file) => {
+        const type = fileType(file.Filename)
+        const selected = String(selectedId) === String(file.ID)
+        return (
+          <div
+            key={file.shareId}
+            className={`pf-card pf-card--received ${selected ? "is-selected" : ""}`}
+            onContextMenu={(e) => openFileMenu(e, file)}
+          >
+            <button
+              className="pf-card-main"
+              onClick={() => setSelectedId(selected ? null : file.ID)}
+              onDoubleClick={() => window.open(openUrl(file, "inspect"), "_blank", "noopener")}
+              aria-pressed={selected}
+              aria-label={`${file.Filename}, shared by ${file.from}`}
+            >
+              <span className="pf-card-top">
+                <FileGlyph type={type} size={18} />
+                <span className="pf-chips">
+                  {freshShares.has(file.shareId) && <span className="pf-chip is-new">New</span>}
+                </span>
+              </span>
+              <span className="pf-card-name" title={file.Filename}>{file.Filename}</span>
+              <span className="pf-card-meta">
+                {file.size}
+                <span className="pf-sep" aria-hidden="true" />
+                {relativeTime(file.sharedAt)}
+              </span>
+              <span className="pf-card-from">
+                <span className="pf-from-dot" aria-hidden="true">{file.from.charAt(0).toUpperCase()}</span>
+                Shared by {file.from}
+              </span>
+            </button>
+            <div className="pf-card-tools">
+              <button className="pf-tool" onClick={(e) => openFileMenu(e, file)} onMouseDown={(e) => e.stopPropagation()} title="More actions" aria-label={`More actions for ${file.Filename}`}>
+                <Icon name="more" size={15} />
+              </button>
+            </div>
+          </div>
+        )
+      })}
+    </div>
+  )
+
+  const renderReceivedList = () => (
+    <div className="pf-table pf-table--received" role="table" aria-label="Files shared with you">
+      <div className="pf-tr pf-tr--head" role="row">
+        {sortHeader("name", "Name", "pf-c-name")}
+        <span className="pf-th pf-c-from">Shared by</span>
+        {sortHeader("largest", "Size", "pf-c-size")}
+        {sortHeader("newest", "Shared", "pf-c-date")}
+        <span className="pf-th pf-c-act" aria-hidden="true" />
+      </div>
+      {visibleFiles.map((file) => {
+        const type = fileType(file.Filename)
+        const selected = String(selectedId) === String(file.ID)
+        return (
+          <div
+            key={file.shareId}
+            role="row"
+            className={`pf-tr ${selected ? "is-selected" : ""}`}
+            onClick={() => setSelectedId(selected ? null : file.ID)}
+            onContextMenu={(e) => openFileMenu(e, file)}
+          >
+            <span className="pf-td pf-c-name" role="cell">
+              <FileGlyph type={type} size={15} />
+              <span className="pf-td-name">
+                <button
+                  className="pf-row-btn"
+                  onClick={(e) => { e.stopPropagation(); setSelectedId(selected ? null : file.ID) }}
+                  aria-pressed={selected}
+                  title={file.Filename}
+                >
+                  {file.Filename}
+                </button>
+              </span>
+              {freshShares.has(file.shareId) && <span className="pf-chip is-new">New</span>}
+            </span>
+            <span className="pf-td pf-c-from" role="cell">
+              <span className="pf-from-dot" aria-hidden="true">{file.from.charAt(0).toUpperCase()}</span>
+              {file.from}
+            </span>
+            <span className="pf-td pf-c-size pf-num" role="cell">{file.size}</span>
+            <span className="pf-td pf-c-date" role="cell" title={new Date(file.sharedAt).toLocaleString()}>{relativeTime(file.sharedAt)}</span>
+            <span className="pf-td pf-c-act" role="cell">
+              <a className="pf-tool" href={openUrl(file, "download")} target="_blank" rel="noreferrer" onClick={(e) => e.stopPropagation()} title="Download" aria-label={`Download ${file.Filename}`}>
+                <Icon name="download" size={15} />
+              </a>
+              <button className="pf-tool" onClick={(e) => openFileMenu(e, file)} onMouseDown={(e) => e.stopPropagation()} title="More actions" aria-label={`More actions for ${file.Filename}`}>
+                <Icon name="more" size={15} />
+              </button>
+            </span>
+          </div>
+        )
+      })}
+    </div>
+  )
+
   const renderGrid = () => (
     <div className="pf-grid">
       {visibleFiles.map((file) => {
@@ -558,7 +735,10 @@ function Profile() {
             >
               <span className="pf-card-top">
                 <FileGlyph type={type} size={18} />
-                {visibilityChip(file)}
+                <span className="pf-chips">
+                  {visibilityChip(file)}
+                  {peopleChip(file)}
+                </span>
               </span>
               <span className="pf-card-name" title={file.Filename}>{file.Filename}</span>
               <span className="pf-card-meta">
@@ -641,7 +821,10 @@ function Profile() {
               </span>
             </span>
             <span className="pf-td pf-c-vis" role="cell">
-              {file.isPublic ? visibilityChip(file) : <span className="pf-chip"><Icon name="lock" size={12} />Private</span>}
+              <span className="pf-chips">
+                {file.isPublic ? visibilityChip(file) : <span className="pf-chip"><Icon name="lock" size={12} />Private</span>}
+                {peopleChip(file)}
+              </span>
             </span>
             <span className="pf-td pf-c-size pf-num" role="cell">{file.size}</span>
             <span className="pf-td pf-c-date" role="cell" title={new Date(file.CreatedAt).toLocaleString()}>{relativeTime(file.CreatedAt)}</span>
@@ -697,18 +880,20 @@ function Profile() {
             {Object.entries(VIEWS).map(([key, v]) => {
               const active = !searching && view === key && !(key === "home" && currentFolderId)
               const extra = key === "home" ? dropTargetProps("root") : {}
-              const count = key === "shared" ? allFiles.filter((f) => f.isPublic).length : null
+              const count = key === "shared" ? allFiles.filter((f) => f.isPublic).length : key === "inbox" ? newShareCount || receivedFiles.length : null
+              const highlight = key === "inbox" && newShareCount > 0
               return (
                 <button
                   key={key}
                   className={`pf-nav-item ${active ? "is-active" : ""} ${key === "home" && dropTarget === "root" ? "is-drop" : ""}`}
+                  aria-label={highlight ? `${v.title}, ${newShareCount} new` : undefined}
                   onClick={() => goTo(key)}
                   aria-current={active ? "page" : undefined}
                   {...extra}
                 >
                   <Icon name={v.icon} size={17} />
                   <span className="pf-nav-label">{v.title}</span>
-                  {count > 0 && <span className="pf-nav-count">{count}</span>}
+                  {count > 0 && <span className={`pf-nav-count ${highlight ? "is-new" : ""}`}>{count}</span>}
                 </button>
               )
             })}
@@ -870,7 +1055,7 @@ function Profile() {
                     </button>
                   </>
                 )}
-                {!searching && view !== "shared" && (
+                {!searching && view !== "shared" && !inbox && (
                   <button className="pf-btn pf-btn--primary pf-upload-btn" onClick={() => pickFiles(view === "home" ? currentFolderId : null)}>
                     <Icon name="upload" size={15} />
                     Upload
@@ -963,6 +1148,8 @@ function Profile() {
                   <p>{empty.text}</p>
                   {empty.action}
                 </div>
+              ) : inbox ? (
+                layout === "grid" ? renderReceivedGrid() : renderReceivedList()
               ) : layout === "grid" ? (
                 renderGrid()
               ) : (
@@ -982,7 +1169,20 @@ function Profile() {
           )}
         </main>
 
-        {selectedFile && (
+        {selectedFile && inbox && (
+          <>
+            <div className="pf-details-backdrop" onClick={() => setSelectedId(null)} />
+            <ReceivedDetails
+              key={selectedFile.shareId}
+              file={selectedFile}
+              openUrl={openUrl}
+              onClose={() => setSelectedId(null)}
+              onRemove={removeReceived}
+            />
+          </>
+        )}
+
+        {selectedFile && !inbox && (
           <>
             <div className="pf-details-backdrop" onClick={() => setSelectedId(null)} />
             <FileDetails
@@ -996,6 +1196,8 @@ function Profile() {
               onCopy={copyLink}
               onMove={moveFile}
               onDelete={deleteFile}
+              ownEmail={user?.email}
+              onToast={toast}
             />
           </>
         )}
@@ -1024,7 +1226,25 @@ function Profile() {
         </div>
       )}
 
-      {fileMenu && (
+      {fileMenu && fileMenu.file.shareId && (
+        <div className="pf-menu" role="menu" style={{ left: fileMenu.left, top: fileMenu.top }} onMouseDown={(e) => e.stopPropagation()}>
+          <a className="pf-menu-item" role="menuitem" href={openUrl(fileMenu.file, "inspect")} target="_blank" rel="noreferrer" onClick={() => setFileMenu(null)}>
+            <Icon name="external" />Open
+          </a>
+          <a className="pf-menu-item" role="menuitem" href={openUrl(fileMenu.file, "download")} target="_blank" rel="noreferrer" onClick={() => setFileMenu(null)}>
+            <Icon name="download" />Download
+          </a>
+          <button className="pf-menu-item" role="menuitem" onClick={() => { setSelectedId(fileMenu.file.ID); setFileMenu(null) }}>
+            <Icon name="users" />Details
+          </button>
+          <div className="pf-menu-divider" />
+          <button className="pf-menu-item pf-menu-item--danger" role="menuitem" onClick={() => { removeReceived(fileMenu.file); setFileMenu(null) }}>
+            <Icon name="close" />Remove from my list
+          </button>
+        </div>
+      )}
+
+      {fileMenu && !fileMenu.file.shareId && (
         <div className="pf-menu" role="menu" style={{ left: fileMenu.left, top: fileMenu.top }} onMouseDown={(e) => e.stopPropagation()}>
           <a className="pf-menu-item" role="menuitem" href={openUrl(fileMenu.file, "inspect")} target="_blank" rel="noreferrer" onClick={() => setFileMenu(null)}>
             <Icon name="external" />Open
@@ -1038,6 +1258,9 @@ function Profile() {
           <button className="pf-menu-item" role="menuitem" onClick={() => { toggleVisibility(fileMenu.file); setFileMenu(null) }}>
             <Icon name={fileMenu.file.isPublic ? "lock" : "globe"} />
             {fileMenu.file.isPublic ? "Make private" : "Turn on public link"}
+          </button>
+          <button className="pf-menu-item" role="menuitem" onClick={() => { setSelectedId(fileMenu.file.ID); setFileMenu(null) }}>
+            <Icon name="users" />Share with people
           </button>
           <button className="pf-menu-item" role="menuitem" onClick={() => { setSelectedId(fileMenu.file.ID); setFileMenu(null) }}>
             <Icon name="move" />Details and move
